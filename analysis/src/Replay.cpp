@@ -877,6 +877,8 @@ bool Replay::ProcessWithRecon(const std::string &input_evio, const std::string &
             bool is_sum = (ev->trigger_bits & prad2::TBIT_sum) != 0;
             bool is_lms = (ev->trigger_bits & prad2::TBIT_lms) != 0;
             bool is_alpha = (ev->trigger_bits & prad2::TBIT_alpha) != 0;
+            //For the special case of random trigger replay, keep all the events no matter what the trigger bits are
+            is_sum = true;
             if (!is_sum && !is_lms && !is_alpha) continue;
 
             // decode FADC250 and reconstruct HyCal data
@@ -899,27 +901,7 @@ bool Replay::ProcessWithRecon(const std::string &input_evio, const std::string &
                         std::string mod_name = moduleName(crate, s, c);
                         if(mod_name.empty()) continue;
 
-                        if(is_lms || is_alpha) {
-                            if(mod_name[0] == 'L'){
-                                if(mod_name.length() != 4) continue;
-                                if(lms_nch >= 4) { lms_nch++; continue; } // guard against overflow
-                                if(mod_name[3] == 'P') ev->lms_id[lms_nch] = 0;
-                                else ev->lms_id[lms_nch] = mod_name[3] - '0';
-                                ana.SetChannelKey(roc.tag, s, c);
-                                ana.Analyze(cd.samples, cd.nsamples, wres);
-                                ev->lms_npeaks[lms_nch] = wres.npeaks;
-                                if(wres.npeaks <= 0) continue;
-                                for (int p = 0; p < wres.npeaks && p < fdec::MAX_PEAKS; ++p) {
-                                    ev->lms_peak_height[lms_nch][p] = wres.peaks[p].height;
-                                    ev->lms_peak_integral[lms_nch][p] = wres.peaks[p].integral;
-                                    ev->lms_peak_time[lms_nch][p] = wres.peaks[p].time;
-                                }
-                                lms_nch++;
-                            }
-                            else continue;
-                        }
-
-                        if(is_sum && !is_lms) {
+                        if(is_sum) {
                             if(mod_name[0] == 'V'){
                                 if(mod_name.length() != 2) continue;
                                 if(veto_nch >= 4) { veto_nch++; continue; } // guard against overflow
