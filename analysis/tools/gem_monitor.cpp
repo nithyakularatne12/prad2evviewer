@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <getopt.h>
@@ -27,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef DATABASE_DIR
@@ -74,6 +76,7 @@ static bool ProcessEVIO(const std::string &input_evio,
                         const std::string &hycal_map_file,
                         const std::string &gem_ped_file,
                         float zerosup_override,
+                        uint32_t trigger_mask,
                         int max_events,
                         std::atomic<long long> &claimed_events,
                         std::unique_ptr<GemMonitorResult> &result);
@@ -259,6 +262,7 @@ int main(int argc, char *argv[])
     int max_files = -1;
     int num_threads = 4;
     int max_events = -1;
+    uint32_t trigger_mask = 0;
 
     static const struct option long_opts[] = {
         {"output",       required_argument, nullptr, 'o'},
@@ -270,12 +274,13 @@ int main(int argc, char *argv[])
         {"hycal-map",    required_argument, nullptr, 'd'},
         {"gem-pedestal", required_argument, nullptr, 'g'},
         {"zerosup",      required_argument, nullptr, 'z'},
+        {"trigger",      required_argument, nullptr, 't'},
         {nullptr, 0, nullptr, 0}
     };
 
     int longidx = 0;
     int opt = 0;
-    while ((opt = getopt_long(argc, argv, "o:f:n:j:c:C:d:g:z:", long_opts, &longidx)) != -1) {
+    while ((opt = getopt_long(argc, argv, "o:f:n:j:c:C:d:g:z:t:", long_opts, &longidx)) != -1) {
         switch (opt) {
             case 'o': output_dir = optarg; break;
             case 'f': max_files = std::atoi(optarg); break;
@@ -286,6 +291,35 @@ int main(int argc, char *argv[])
             case 'd': daq_map = optarg; break;
             case 'g': gem_ped_file = optarg; break;
             case 'z': zerosup_override = std::atof(optarg); break;
+            case 't': {
+                static constexpr uint32_t trigger_masks[] = {
+                    prad2::TBIT_sum,
+                    prad2::TBIT_1cl,
+                    prad2::TBIT_2cl,
+                    prad2::TBIT_3cl
+                };
+                auto add_trigger = [&](const char *value) {
+                    char *end = nullptr;
+                    const long selection = std::strtol(value, &end, 10);
+                    if (!end || *end != '\0' || selection < 0 || selection > 3) {
+                        std::cerr << "Invalid -t value '" << value
+                                  << "' (expected 0, 1, 2, or 3)\n";
+                        return false;
+                    }
+                    trigger_mask |= trigger_masks[selection];
+                    return true;
+                };
+
+                if (!add_trigger(optarg)) return 1;
+                while (optind < argc) {
+                    char *end = nullptr;
+                    std::strtol(argv[optind], &end, 10);
+                    if (!end || *end != '\0') break;
+                    if (!add_trigger(argv[optind])) return 1;
+                    ++optind;
+                }
+                break;
+            }
             default: return 1;
         }
     }
@@ -301,7 +335,8 @@ int main(int argc, char *argv[])
             << "Usage: gem_monitor <evio_file_or_dir> [more files/dirs...] -o output_dir\n"
             << "       [-f max_files] [-j threads] [-n max_events]\n"
             << "       [-C daq_config.json] [-d hycal_map.json]\n"
-            << "       [-c run_config.json] [-g gem_ped_file] [-z zerosup]\n";
+            << "       [-c run_config.json] [-g gem_ped_file] [-z zerosup]\n"
+            << "       [-t 0 1 2 3]  (one or more selections, OR logic)\n";
         return 1;
     }
 
@@ -328,7 +363,26 @@ int main(int argc, char *argv[])
     std::cout << "Processing " << num_files << " EVIO file(s) with "
               << num_threads << " thread(s)\n"
               << "DAQ config: " << daq_config << "\n"
-              << "Output: " << output_file << "\n";
+              << "Output: " << output_file << "\n"
+              << "Trigger selection: ";
+    if (trigger_mask == 0) {
+        std::cout << "all events\n";
+    } else {
+        bool first = true;
+        const std::array<std::pair<uint32_t, const char *>, 4> trigger_names = {{
+            {prad2::TBIT_sum, "raw sum"},
+            {prad2::TBIT_1cl, "1-cluster"},
+            {prad2::TBIT_2cl, "2-cluster"},
+            {prad2::TBIT_3cl, "3-cluster"}
+        }};
+        for (const auto &[mask, name] : trigger_names) {
+            if ((trigger_mask & mask) == 0) continue;
+            if (!first) std::cout << " OR ";
+            std::cout << name;
+            first = false;
+        }
+        std::cout << "\n";
+    }
 
     std::vector<std::unique_ptr<GemMonitorResult>> results(num_files);
     std::atomic<int> next_file{0};
@@ -354,7 +408,7 @@ int main(int argc, char *argv[])
                 bool ok = ProcessEVIO(
                     evio_files[idx], gRunConfig, db_dir, run_config,
                     daq_config, daq_map, gem_ped_file, zerosup_override,
-                    max_events, claimed_events, results[idx]);
+                    trigger_mask, max_events, claimed_events, results[idx]);
                 if (!ok) ++errors;
             }
         });
@@ -396,6 +450,7 @@ static bool ProcessEVIO(const std::string &input_evio,
                         const std::string &hycal_map_file,
                         const std::string &gem_ped_file,
                         float zerosup_override,
+                        uint32_t trigger_mask,
                         int max_events,
                         std::atomic<long long> &claimed_events,
                         std::unique_ptr<GemMonitorResult> &result)
@@ -445,6 +500,12 @@ static bool ProcessEVIO(const std::string &input_evio,
                 event->clear();
                 ssp_evt->clear();
                 if (!channel.DecodeEvent(event_index, *event, ssp_evt.get())) continue;
+
+                // No -t means no trigger cut.  Multiple -t selections are
+                // combined in trigger_mask and therefore use OR logic.
+                if (trigger_mask != 0
+                    && (event->info.trigger_bits & trigger_mask) == 0)
+                    continue;
 
                 if (max_events > 0) {
                     const long long ticket = claimed_events.fetch_add(1);
