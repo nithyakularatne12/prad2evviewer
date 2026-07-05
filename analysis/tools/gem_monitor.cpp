@@ -55,6 +55,7 @@ struct GemMonitorResult {
     HistGrid occupancy_per_strip_pos;
     HistGrid h_max_timebin;
     std::unique_ptr<TH1F> occupancy;
+    std::array<std::array<int, 2>, 4> strip_counts{};
     long long processed = 0;
 };
 
@@ -112,6 +113,7 @@ static std::unique_ptr<GemMonitorResult> makeResult(const gem::GemSystem &gem_sy
                 n_strips = std::max(1, cfg.n_apvs * 128);
                 plane_size = (cfg.size > 0.f) ? cfg.size : n_strips * cfg.pitch;
             }
+            result->strip_counts[det][plane] = n_strips;
             const std::string suffix = std::to_string(det) + "_" + std::to_string(plane);
             const std::string label = "GEM" + std::to_string(det)
                                     + ((plane == 0) ? " X" : " Y");
@@ -130,11 +132,11 @@ static std::unique_ptr<GemMonitorResult> makeResult(const gem::GemSystem &gem_sy
                 n_strips + 1, -0.5, n_strips + 0.5);
             result->occupancy_per_strip_id[det][plane] = std::make_unique<TH1F>(
                 ("h_occupancy_per_strip_id_" + suffix).c_str(),
-                (label + " occupancy per strip ID;Strip ID;Entries").c_str(),
+                (label + " occupancy per strip ID;Strip ID;Fire probability/event").c_str(),
                 n_strips, -0.5, n_strips - 0.5);
             result->occupancy_per_strip_pos[det][plane] = std::make_unique<TH1F>(
                 ("h_occupancy_per_strip_pos_" + suffix).c_str(),
-                (label + " occupancy per strip position;Position (mm);Entries").c_str(),
+                (label + " occupancy per strip position;Position (mm);Fire probability/event").c_str(),
                 n_strips, -0.5 * plane_size, 0.5 * plane_size);
             result->h_max_timebin[det][plane] = std::make_unique<TH1F>(
                 ("h_max_timebin_" + suffix).c_str(),
@@ -152,7 +154,7 @@ static std::unique_ptr<GemMonitorResult> makeResult(const gem::GemSystem &gem_sy
 
     result->occupancy = std::make_unique<TH1F>(
         "occupancy",
-        "Average fired strips per event;GEM plane;Average fired strips/event",
+        "Average strip occupancy per event;GEM plane;Occupancy (%)",
         8, 0.5, 8.5);
     for (int det = 0; det < 4; ++det) {
         for (int plane = 0; plane < 2; ++plane) {
@@ -183,13 +185,37 @@ static void mergeResult(GemMonitorResult &dst, const GemMonitorResult &src)
 
 static void updateOccupancySummary(GemMonitorResult &result)
 {
+    if (result.processed > 0) {
+        const double n_events = static_cast<double>(result.processed);
+        for (int det = 0; det < 4; ++det) {
+            for (int plane = 0; plane < 2; ++plane) {
+                TH1F *occupancy_hists[] = {
+                    result.occupancy_per_strip_id[det][plane].get(),
+                    result.occupancy_per_strip_pos[det][plane].get()
+                };
+                for (TH1F *hist : occupancy_hists) {
+                    for (int bin = 1; bin <= hist->GetNbinsX(); ++bin) {
+                        const double probability = hist->GetBinContent(bin) / n_events;
+                        const double variance = probability * (1. - probability) / n_events;
+                        hist->SetBinContent(bin, probability);
+                        hist->SetBinError(bin, std::sqrt(std::max(0., variance)));
+                    }
+                }
+            }
+        }
+    }
+
     result.occupancy->Reset();
     for (int det = 0; det < 4; ++det) {
         for (int plane = 0; plane < 2; ++plane) {
             const int bin = det * 2 + plane + 1;
             const TH1F *count_hist = result.h_fired_strip_count[det][plane].get();
-            result.occupancy->SetBinContent(bin, count_hist->GetMean());
-            result.occupancy->SetBinError(bin, count_hist->GetMeanError());
+            const int n_strips = result.strip_counts[det][plane];
+            const double percent_scale = (n_strips > 0) ? 100. / n_strips : 0.;
+            result.occupancy->SetBinContent(
+                bin, count_hist->GetMean() * percent_scale);
+            result.occupancy->SetBinError(
+                bin, count_hist->GetMeanError() * percent_scale);
         }
     }
 }
@@ -462,12 +488,22 @@ static bool ProcessEVIO(const std::string &input_evio,
                         gem_ch[det][plane] = static_cast<int>(strips.size());
                         result->h_fired_strip_count[det][plane]->Fill(gem_ch[det][plane]);
 
+                        // Occupancy is a per-event probability, so a mapped
+                        // strip ID contributes at most once in this event.
+                        std::vector<bool> strip_fired(
+                            result->strip_counts[det][plane], false);
                         for (const auto &strip : strips) {
                             result->h_strip_peak[det][plane]->Fill(strip.peak_adc);
                             result->h_strip_charge[det][plane]->Fill(strip.total_charge);
+                            result->h_max_timebin[det][plane]->Fill(strip.max_timebin);
+
+                            if (strip.strip_id < 0
+                                || strip.strip_id >= static_cast<int>(strip_fired.size())
+                                || strip_fired[strip.strip_id])
+                                continue;
+                            strip_fired[strip.strip_id] = true;
                             result->occupancy_per_strip_id[det][plane]->Fill(strip.strip_id);
                             result->occupancy_per_strip_pos[det][plane]->Fill(strip.position);
-                            result->h_max_timebin[det][plane]->Fill(strip.max_timebin);
                         }
                     }
                 }
